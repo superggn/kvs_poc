@@ -1,7 +1,12 @@
 use anyhow::Result;
-use kvs_poc::{MemTable, ProstServerStream, Service, ServiceInner, TlsServerAcceptor};
+use kvs_poc::{
+    MemTable, ProstServerStream, Service, ServiceInner, TlsServerAcceptor, YamuxHandle,
+    spawn_yamux_driver,
+};
 use tokio::net::TcpListener;
+use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::info;
+use yamux::{Config, Mode};
 
 /// init addr / tcpListener / service
 /// loop {
@@ -25,8 +30,20 @@ async fn main() -> Result<()> {
         let tls = acceptor.clone();
         let (raw_stream, addr) = listener.accept().await?;
         let stream = tls.accept(raw_stream).await?;
+        let mut yamux_handle = spawn_yamux_driver(stream, Mode::Server, Config::default());
+        let svc_cl = service.clone();
+        tokio::spawn(async move {
+            loop {
+                let stream_res = yamux_handle.next_incoming().await;
+                match stream_res {
+                    Some(stream) => {
+                        let stream = ProstServerStream::new(stream.compat(), svc_cl.clone());
+                        tokio::spawn(async move { stream.process().await });
+                    }
+                    None => (),
+                }
+            }
+        });
         info!("Client {:?} connected", addr);
-        let stream = ProstServerStream::new(stream, service.clone());
-        tokio::spawn(async move { stream.process().await });
     }
 }

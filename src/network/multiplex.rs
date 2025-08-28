@@ -1,393 +1,252 @@
-use crate::Value;
-use futures::{Future, future, task::Poll};
-use std::{marker::PhantomData, sync::Arc};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Mutex;
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
-use tracing;
+use futures::future;
+use std::collections::VecDeque;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::compat::TokioAsyncReadCompatExt;
 use yamux::{Config, Connection, ConnectionError, Mode};
 
-/// Yamux 控制结构
-pub struct YamuxCtrl<S> {
-    /// yamux connection
-    conn: Arc<Mutex<Connection<Compat<S>>>>,
-    _conn: PhantomData<S>,
+pub struct YamuxHandle {
+    incoming_rx: mpsc::UnboundedReceiver<Result<yamux::Stream, ConnectionError>>,
+    cmd_tx: mpsc::UnboundedSender<DriverCmd>,
 }
 
-impl<S> YamuxCtrl<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    /// 创建 yamux 客户端
-    pub fn new_client(stream: S, config: Option<Config>) -> Self {
-        Self::new(stream, config, true, |_stream| future::ready(Ok(())))
-    }
+enum DriverCmd {
+    OpenOutbound {
+        resp: oneshot::Sender<Result<yamux::Stream, ConnectionError>>,
+    },
+    Close,
+}
 
-    /// 创建 yamux 服务端，服务端我们需要具体处理 stream
-    pub fn new_server<F, Fut>(stream: S, config: Option<Config>, f: F) -> Self
-    where
-        F: FnMut(yamux::Stream) -> Fut,
-        F: Send + 'static,
-        Fut: Future<Output = Result<(), ConnectionError>> + Send + 'static,
-    {
-        Self::new(stream, config, false, f)
-    }
-
-    // 创建 YamuxCtrl
-    /// 把 yamux config 设定一下
-    /// config + stream + mode => yamux_conn
-    /// yamux_conn => clone
-    fn new<F, Fut>(stream: S, config: Option<Config>, is_client: bool, mut f: F) -> Self
-    where
-        F: FnMut(yamux::Stream) -> Fut,
-        F: Send + 'static,
-        Fut: Future<Output = Result<(), ConnectionError>> + Send + 'static,
-    {
-        let mode = if is_client {
-            Mode::Client
-        } else {
-            Mode::Server
-        };
-
-        // Create config with more conservative settings
-        let mut config = config.unwrap_or_default();
-        let max_streams = 100;
-        // Set window size to meet yamux minimum requirements (256 KiB per stream)
-        let window_size = 256 * 1024;
-        let connection_window = window_size * max_streams;
-
-        config.set_max_num_streams(max_streams);
-        config.set_max_connection_receive_window(Some(connection_window));
-        config.set_read_after_close(true);
-
-        // Create connection
-        let conn = Arc::new(Mutex::new(Connection::new(stream.compat(), config, mode)));
-        let conn_clone = conn.clone();
-
-        // Handle all streams
-        tokio::spawn(async move {
-            tracing::info!("Starting yamux connection handler");
-            loop {
-                let mut conn = conn_clone.lock().await;
-                match future::poll_fn(|cx| conn.poll_next_inbound(cx)).await {
-                    Some(Ok(stream)) => {
-                        tracing::info!("Received new stream");
-                        match f(stream).await {
-                            Ok(_) => tracing::info!("Stream handled successfully"),
-                            Err(e) => {
-                                tracing::error!("Error handling stream: {:?}", e);
-                                break;
-                            }
-                        }
-                    }
-                    Some(Err(e)) => {
-                        tracing::error!("Error receiving stream: {:?}", e);
-                        break;
-                    }
-                    None => {
-                        tracing::info!("No more streams, connection closed");
-                        break;
-                    }
-                }
+impl YamuxHandle {
+    pub async fn next_incoming(&mut self) -> Option<yamux::Stream> {
+        match self.incoming_rx.recv().await {
+            Some(Ok(s)) => Some(s),
+            Some(Err(e)) => {
+                println!("error: {:?}", e);
+                None
             }
-            tracing::info!("Yamux connection handler finished");
-            Ok::<_, ConnectionError>(())
-        });
-
-        Self {
-            conn,
-            _conn: PhantomData::default(),
+            None => None,
         }
     }
-
-    /// 打开一个新的 stream
-    pub async fn open_stream(&mut self) -> Result<Compat<yamux::Stream>, ConnectionError> {
-        tracing::info!("Opening new yamux stream");
-        let mut conn = self.conn.lock().await;
-        let stream = future::poll_fn(|cx| match conn.poll_new_outbound(cx) {
-            Poll::Ready(result) => match result {
-                Ok(stream) => {
-                    tracing::info!("Successfully created new outbound stream");
-                    Poll::Ready(Ok(stream))
-                }
-                Err(e) => {
-                    tracing::error!("Failed to create outbound stream: {:?}", e);
-                    Poll::Ready(Err(e))
-                }
-            },
-            Poll::Pending => {
-                tracing::debug!("Waiting for outbound stream creation...");
-                Poll::Pending
-            }
-        })
-        .await?;
-        tracing::info!("New yamux stream opened successfully");
-        Ok(stream.compat())
+    pub async fn open_outbound(&self) -> Result<yamux::Stream, ConnectionError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DriverCmd::OpenOutbound { resp: tx })
+            .map_err(|_| ConnectionError::Closed)?;
+        rx.await.map_err(|_| ConnectionError::Closed)?
+    }
+    pub fn close(&self) {
+        let _ = self.cmd_tx.send(DriverCmd::Close);
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::net::SocketAddr;
+// client & server 通用
+pub fn spawn_yamux_driver<S>(io: S, mode: Mode, config: yamux::Config) -> YamuxHandle
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (incoming_tx, incoming_rx) =
+        mpsc::unbounded_channel::<Result<yamux::Stream, ConnectionError>>();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<DriverCmd>();
 
-    use super::*;
-    use crate::{
-        CommandRequest, KvError, MemTable, ProstClientStream, ProstServerStream, Service,
-        ServiceInner, Storage, TlsServerAcceptor, assert_res_ok,
-        network::tls::tls_utils::{tls_acceptor, tls_connector},
-        utils::DummyStream,
-    };
-    use anyhow::Result;
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio_rustls::server;
-    use tracing::warn;
-
-    pub async fn start_server_with<Store>(
-        addr: &str,
-        tls: TlsServerAcceptor,
-        store: Store,
-        f: impl Fn(server::TlsStream<TcpStream>, Service) + Send + Sync + 'static,
-    ) -> Result<SocketAddr, KvError>
-    where
-        Store: Storage,
-        Service: From<ServiceInner<Store>>,
-    {
-        let listener = TcpListener::bind(addr).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let service: Service = ServiceInner::new(store).into();
-
-        tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, addr)) => {
-                        tracing::info!("Accepted connection from {}", addr);
-                        match tls.accept(stream).await {
-                            Ok(stream) => {
-                                tracing::info!("TLS connection established with {}", addr);
-                                f(stream, service.clone());
-                            }
-                            Err(e) => {
-                                tracing::error!("Failed to establish TLS with {}: {:?}", addr, e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to accept connection: {:?}", e);
+    tokio::spawn(async move {
+        let mut conn = Connection::new(io.compat(), config, mode);
+        let mut pending_outbounds: VecDeque<
+            oneshot::Sender<Result<yamux::Stream, ConnectionError>>,
+        > = VecDeque::new();
+        loop {
+            // poll_fn => Ready<Option<is_outbound_stream, Result<stream, ConnectionError>>>
+            //         => Ready(Some(outbound_flag, Ok(stream)))
+            //         => Ready(Some(outbound_flag, Err(ConnectionError)))
+            //         => Ready(None)
+            let net_fut = future::poll_fn(|cx| {
+                // if someone's waiting => try outbound
+                if !pending_outbounds.is_empty() {
+                    if let std::task::Poll::Ready(out_stream) = conn.poll_new_outbound(cx) {
+                        // Some((true, 出站结果))
+                        return std::task::Poll::Ready(Some((true, out_stream)));
                     }
                 }
-            }
-        });
-
-        Ok(addr)
-    }
-
-    /// 创建 ymaux server
-    pub async fn start_yamux_server<Store>(
-        addr: &str,
-        tls: TlsServerAcceptor,
-        store: Store,
-    ) -> Result<SocketAddr, KvError>
-    where
-        Store: Storage,
-        Service: From<ServiceInner<Store>>,
-    {
-        let f = |stream, service: Service| {
-            let mut config = Config::default();
-            let max_streams = 100;
-            let window_size = 256 * 1024; // 256 KiB per stream
-            let connection_window = window_size * max_streams;
-
-            config.set_max_num_streams(max_streams);
-            config.set_max_connection_receive_window(Some(connection_window));
-            config.set_read_after_close(true);
-
-            tracing::info!(
-                "Creating yamux server with config: window_size={}, max_streams={}",
-                window_size,
-                max_streams
-            );
-
-            YamuxCtrl::new_server(stream, Some(config), move |s| {
-                let svc = service.clone();
-                async move {
-                    tracing::info!("Processing new yamux stream");
-                    let stream = ProstServerStream::new(s.compat(), svc);
-
-                    // Process the stream in a separate task
-                    tokio::spawn(async move {
-                        match stream.process().await {
-                            Ok(_) => tracing::info!("Stream processed successfully"),
-                            Err(e) => tracing::error!("Error processing stream: {:?}", e),
-                        }
-                    });
-
-                    // Return Ok immediately to allow yamux to continue accepting new streams
-                    Ok(())
+                // try inbound
+                match conn.poll_next_inbound(cx) {
+                    std::task::Poll::Ready(Some(inb)) => {
+                        // Some((false, 入站结果))
+                        std::task::Poll::Ready(Some((false, inb)))
+                    }
+                    std::task::Poll::Ready(None) => {
+                        // 连接已关闭
+                        std::task::Poll::Ready(None)
+                    }
+                    std::task::Poll::Pending => std::task::Poll::Pending,
                 }
             });
-        };
-        start_server_with(addr, tls, store, f).await
-    }
-
-    #[tokio::test]
-    async fn yamux_ctrl_creation_should_work() -> Result<()> {
-        let s = DummyStream::default();
-        let mut ctrl = YamuxCtrl::new_client(s, None);
-        let stream = ctrl.open_stream().await;
-
-        assert!(stream.is_ok());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn yamux_ctrl_client_server_should_work() -> Result<()> {
-        tracing::info!("Starting yamux client-server test");
-
-        // Create TLS yamux server with timeout
-        let acceptor = tls_acceptor(false)?;
-        let addr = start_yamux_server("127.0.0.1:0", acceptor, MemTable::new()).await?;
-        tracing::info!("Yamux server started at {}", addr);
-
-        // Create TLS yamux client with timeout
-        let connector = tls_connector(false)?;
-        let stream = match tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            TcpStream::connect(addr),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => {
-                tracing::info!("TCP connection established");
-                stream
-            }
-            Ok(Err(e)) => {
-                tracing::error!("Failed to establish TCP connection: {:?}", e);
-                return Err(e.into());
-            }
-            Err(_) => {
-                tracing::error!("Timeout while establishing TCP connection");
-                return Err(anyhow::anyhow!("Timeout while establishing TCP connection"));
-            }
-        };
-
-        let stream = match tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            connector.connect(stream),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => {
-                tracing::info!("TLS connection established");
-                stream
-            }
-            Ok(Err(e)) => {
-                tracing::error!("Failed to establish TLS connection: {:?}", e);
-                return Err(e.into());
-            }
-            Err(_) => {
-                tracing::error!("Timeout while establishing TLS connection");
-                return Err(anyhow::anyhow!("Timeout while establishing TLS connection"));
-            }
-        };
-
-        // Create yamux client with custom config
-        let mut config = Config::default();
-        let max_streams = 100;
-        let window_size = 256 * 1024; // 256 KiB per stream
-        let connection_window = window_size * max_streams;
-
-        config.set_max_num_streams(max_streams);
-        config.set_max_connection_receive_window(Some(connection_window));
-        config.set_read_after_close(true);
-
-        let mut ctrl = YamuxCtrl::new_client(stream, Some(config));
-        tracing::info!(
-            "Yamux client created with config: window_size={}, max_streams={}",
-            window_size,
-            max_streams
-        );
-
-        // Test sequence with proper cleanup
-        let test_result = async {
-            // Open stream with timeout
-            let stream =
-                match tokio::time::timeout(tokio::time::Duration::from_secs(5), ctrl.open_stream())
-                    .await
-                {
-                    Ok(Ok(stream)) => {
-                        tracing::info!("Yamux stream opened successfully");
-                        stream
+            tokio::select! {
+                // —— 唯一借用 conn 的分支 —— //
+                event = net_fut => {
+                    match event {
+                        // is_out == true => outbound_stream
+                        Some((true, out_res)) => {
+                            if let Some(tx) = pending_outbounds.pop_front() {
+                                let _ = tx.send(out_res);
+                            }
+                        }
+                        // is_out == false inbound_stream
+                        Some((false, in_res)) => {
+                            match in_res {
+                                Ok(s) => { let _ = incoming_tx.send(Ok(s)); }
+                                Err(e) => {
+                                    println!("error, {:?}", e);
+                                    let _ = incoming_tx.send(Err(e));
+                                    // e 通常不可 Clone
+                                    while let Some(tx) = pending_outbounds.pop_front() {
+                                        let _ = tx.send(Err(ConnectionError::Closed));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        // None => 对端关闭
+                        None => {
+                            while let Some(tx) = pending_outbounds.pop_front() {
+                                let _ = tx.send(Err(ConnectionError::Closed));
+                            }
+                            break;
+                        }
                     }
-                    Ok(Err(e)) => {
-                        tracing::error!("Failed to open yamux stream: {:?}", e);
-                        return Err(e.into());
+                }
+                // —— 不借用 conn 的分支 —— //
+                // push oneshot_outbound_sender in pending_outbounds
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(DriverCmd::OpenOutbound { resp }) => {
+                            pending_outbounds.push_back(resp);
+                        }
+                        Some(DriverCmd::Close) | None => {
+                            // 优雅关闭：把 poll_close 变成可 .await 的 Future
+                            let _ = future::poll_fn(|cx| conn.poll_close(cx)).await;
+                            break;
+                        }
                     }
-                    Err(_) => {
-                        tracing::error!("Timeout while opening yamux stream");
-                        return Err(anyhow::anyhow!("Timeout while opening yamux stream"));
-                    }
-                };
-
-            // Create client
-            let mut client = ProstClientStream::new(stream);
-            tracing::info!("ProstClientStream created");
-
-            // Test HSET
-            let cmd = CommandRequest::new_hset("t1", "k1", "v1".into());
-            tracing::info!("Sending HSET command");
-            let res = match tokio::time::timeout(
-                tokio::time::Duration::from_secs(5),
-                client.execute_unary(&cmd),
-            )
-            .await
-            {
-                Ok(Ok(res)) => {
-                    tracing::info!("HSET command completed successfully");
-                    res
                 }
-                Ok(Err(e)) => {
-                    tracing::error!("Failed to execute HSET command: {:?}", e);
-                    return Err(e.into());
-                }
-                Err(_) => {
-                    tracing::error!("Timeout while executing HSET command");
-                    return Err(anyhow::anyhow!("Timeout while executing HSET command"));
-                }
-            };
-            assert_res_ok(res, &[Value::default()], &[]);
-
-            // Test HGET
-            let cmd = CommandRequest::new_hget("t1", "k1");
-            tracing::info!("Sending HGET command");
-            let res = match tokio::time::timeout(
-                tokio::time::Duration::from_secs(5),
-                client.execute_unary(&cmd),
-            )
-            .await
-            {
-                Ok(Ok(res)) => {
-                    tracing::info!("HGET command completed successfully");
-                    res
-                }
-                Ok(Err(e)) => {
-                    tracing::error!("Failed to execute HGET command: {:?}", e);
-                    return Err(e.into());
-                }
-                Err(_) => {
-                    tracing::error!("Timeout while executing HGET command");
-                    return Err(anyhow::anyhow!("Timeout while executing HGET command"));
-                }
-            };
-            assert_res_ok(res, &["v1".into()], &[]);
-
-            Ok::<_, anyhow::Error>(())
+            }
         }
-        .await;
+    });
 
-        // Ensure cleanup happens
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        tracing::info!("Test cleanup completed");
+    YamuxHandle {
+        incoming_rx,
+        cmd_tx,
+    }
+}
 
-        test_result
+pub fn start_new_server<S>(io: S) -> YamuxHandle
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_yamux_driver(io, Mode::Server, Config::default())
+}
+pub fn start_new_client() {}
+
+// todo migrate previous geektime tests
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_util::codec::{Framed, LinesCodec};
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
+    use yamux::{Config, Mode};
+
+    /// 启动一个 echo server：收到的行加 "resp_" 前缀返回
+    async fn start_echo_server() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut handle = spawn_yamux_driver(sock, Mode::Server, Config::default());
+
+                tokio::spawn(async move {
+                    while let Some(stream) = handle.next_incoming().await {
+                        tokio::spawn(async move {
+                            let mut framed = Framed::new(stream.compat(), LinesCodec::new());
+                            while let Some(Ok(line)) = framed.next().await {
+                                let _ = framed.send(format!("resp_{line}")).await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn basic_roundtrip_should_work() {
+        let addr = start_echo_server().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let client = spawn_yamux_driver(sock, Mode::Client, Config::default());
+
+        // 开一个出站子流
+        let stream = client.open_outbound().await.unwrap();
+        let mut framed = Framed::new(stream.compat(), LinesCodec::new());
+
+        framed.send("hello").await.unwrap();
+        let resp = framed.next().await.unwrap().unwrap();
+        assert_eq!(resp, "resp_hello");
+    }
+
+    #[tokio::test]
+    async fn multiple_outbounds_concurrent() {
+        let addr = start_echo_server().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let client = spawn_yamux_driver(sock, Mode::Client, Config::default());
+
+        let mut tasks = vec![];
+        for i in 0..5 {
+            let c = YamuxHandle {
+                incoming_rx: {
+                    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    rx
+                },
+                cmd_tx: client.cmd_tx.clone(),
+            };
+            tasks.push(tokio::spawn(async move {
+                let s = c.open_outbound().await.unwrap();
+                let mut framed = Framed::new(s.compat(), LinesCodec::new());
+                let msg = format!("m{i}");
+                framed.send(msg.as_str()).await.unwrap();
+                let resp = framed.next().await.unwrap().unwrap();
+                assert_eq!(resp, format!("resp_m{i}"));
+            }));
+        }
+
+        for t in tasks {
+            t.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn close_should_reject_future_open() {
+        let addr = start_echo_server().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let client = spawn_yamux_driver(sock, Mode::Client, Config::default());
+
+        // 正常先开一次
+        let _ = client.open_outbound().await.unwrap();
+
+        // 主动关闭
+        client.close();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 再次 open 应该报错
+        let res = client.open_outbound().await;
+        assert!(res.is_err());
     }
 }

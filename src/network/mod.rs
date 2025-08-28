@@ -7,6 +7,7 @@ mod tls;
 use crate::{CommandRequest, CommandResponse, KvError, Service};
 pub use frame::{FrameCodec, read_frame};
 use futures::{SinkExt, StreamExt};
+pub use multiplex::{YamuxHandle, spawn_yamux_driver};
 pub use stream::ProstStream;
 pub use stream_result::StreamResult;
 pub use tls::{TlsClientConnector, TlsServerAcceptor};
